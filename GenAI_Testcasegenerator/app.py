@@ -1,57 +1,63 @@
-import os
+# =========================================
+# GenAI QA Agent - Streamlit UI (Groq + Render Ready)
+# =========================================
+
 import json
+import os
 from io import BytesIO
-import requests
+
 import pandas as pd
+import requests
 import streamlit as st
-from sklearn.feature_extraction.text import TfidfVectorizer
+from sentence_transformers import SentenceTransformer
 from sklearn.metrics.pairwise import cosine_similarity
 
 # ------------------------------
-# Groq API Config (Free Cloud Llama 3)
+# Page Config
 # ------------------------------
+st.set_page_config(page_title="GenAI QA Agent", layout="wide")
+
+# ------------------------------
+# Groq Config
+# ------------------------------
+GROQ_API_URL = "https://api.groq.com/openai/v1/chat/completions"
+GROQ_MODEL = "llama-3.3-70b-versatile"
 GROQ_API_KEY = os.getenv("GROQ_API_KEY")
-GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
-MODEL = "llama-3.3-70b-versatile"
 
 
 # ------------------------------
-# Data Loaders (Safe for Missing Files)
+# Load Embedding Model (Cached)
 # ------------------------------
-def load_defects():
-    try:
-        with open("defects.json", "r", encoding="utf-8") as f:
-            return json.load(f)
-    except (FileNotFoundError, json.JSONDecodeError):
-        return []
+@st.cache_resource
+def load_embed_model():
+    return SentenceTransformer("all-MiniLM-L6-v2")
 
 
+model_embed = load_embed_model()
+
+
+# ------------------------------
+# Data Loaders
+# ------------------------------
 def load_test_history():
     try:
         with open("test_history.json", "r", encoding="utf-8") as f:
             return json.load(f)
-    except (FileNotFoundError, json.JSONDecodeError):
+    except FileNotFoundError:
         return []
 
 
-# ------------------------------
-# Lightweight Similarity Search (TF-IDF)
-# ------------------------------
 def retrieve_similar_tests(requirement, history, top_k=3):
     if not history:
         return []
 
-    texts = []
-    for item in history:
-        steps = item.get("steps", "")
-        if isinstance(steps, list):
-            steps = " ".join(steps)
-        texts.append(f"{item.get('title', '')} {steps}")
+    texts = [
+        f"{item.get('title', '')} {item.get('steps', '')}" for item in history
+    ]
+    embeddings = model_embed.encode(texts)
+    query_embedding = model_embed.encode([requirement])
 
-    vectorizer = TfidfVectorizer(stop_words="english")
-    tfidf_matrix = vectorizer.fit_transform(texts + [requirement])
-
-    scores = cosine_similarity(tfidf_matrix[-1], tfidf_matrix[:-1])[0]
+    scores = cosine_similarity(query_embedding, embeddings)[0]
     k = min(top_k, len(history))
     top_indices = scores.argsort()[-k:][::-1]
 
@@ -59,7 +65,7 @@ def retrieve_similar_tests(requirement, history, top_k=3):
 
 
 # ------------------------------
-# Generate Test Cases via Groq
+# Generate Test Cases (Groq API)
 # ------------------------------
 def generate_test_cases(requirement):
     if not GROQ_API_KEY:
@@ -69,61 +75,79 @@ def generate_test_cases(requirement):
     history = load_test_history()
     similar_tests = retrieve_similar_tests(requirement, history)
 
-    context = "\n".join([
-        f"- {t.get('title', '')}: {t.get('expected_result', '')}"
-        for t in similar_tests
-    ]) or "None"
+    context = "\n".join(
+        [
+            f"- {t.get('title', '')}: {t.get('expected_result', '')}"
+            for t in similar_tests
+        ]
+    )
 
     prompt = f"""
-    You are a Senior QA Engineer.
+You are a Senior QA Engineer.
 
-    Requirement:
-    {requirement}
+Requirement:
+{requirement}
 
-    Existing Test Knowledge:
-    {context}
+Existing Test Knowledge:
+{context if context else "None"}
 
-    Instructions:
-    - Do not duplicate existing tests
-    - Improve coverage using past defects
-    - Generate Functional, Negative, Boundary, and Edge test cases
-    - Return strictly valid JSON array only (no markdown, no extra text)
+Instructions:
+- Generate Functional, Negative, Boundary, and Edge test cases
+- Do not duplicate existing tests
+- Improve coverage using past defects
+- Return strictly valid JSON array only (no markdown, no explanation)
 
-    Output format:
-    [
-      {{
-        "title": "",
-        "steps": ["Step 1", "Step 2"],
-        "expected_result": "",
-        "priority": "High/Medium/Low",
-        "type": "Functional/Negative/Boundary/Edge"
-      }}
-    ]
-    """
+Output format:
+[
+  {{
+    "title": "",
+    "steps": ["Step 1", "Step 2"],
+    "expected_result": "",
+    "priority": "High/Medium/Low",
+    "type": "Functional/Negative/Boundary/Edge"
+  }}
+]
+"""
 
     headers = {
         "Authorization": f"Bearer {GROQ_API_KEY}",
-        "Content-Type": "application/json"
+        "Content-Type": "application/json",
     }
 
     payload = {
-        "model": MODEL,
-        "messages": [{"role": "user", "content": prompt}],
-        "temperature": 0.3
+        "model": GROQ_MODEL,
+        "messages": [
+            {
+                "role": "system",
+                "content": "You are a Senior QA Engineer. Respond with valid JSON only.",
+            },
+            {"role": "user", "content": prompt},
+        ],
+        "temperature": 0.2,
     }
 
     try:
-        response = requests.post(GROQ_URL, headers=headers, json=payload, timeout=60)
-        if response.status_code != 200:
-            st.error(f"❌ API error ({response.status_code}): {response.text}")
-            return []
+        response = requests.post(
+            GROQ_API_URL, headers=headers, json=payload, timeout=60
+        )
+    except requests.RequestException as e:
+        st.error(f"❌ Network error calling Groq API: {e}")
+        return []
 
-        output = response.json()["choices"][0]["message"]["content"]
+    if response.status_code != 200:
+        st.error(f"❌ Groq API error ({response.status_code}): {response.text}")
+        return []
+
+    output = response.json()["choices"][0]["message"]["content"]
+
+    try:
         start = output.find("[")
         end = output.rfind("]") + 1
-        return json.loads(output[start:end])
-    except Exception as e:
-        st.error(f"❌ Failed to generate or parse response: {e}")
+        json_str = output[start:end]
+        return json.loads(json_str)
+    except Exception:
+        st.error("❌ Failed to parse JSON response from Groq.")
+        st.code(output)
         return []
 
 
@@ -137,14 +161,20 @@ def convert_to_df(test_cases):
         if isinstance(steps, list):
             steps = "\n".join(str(s) for s in steps)
 
-        rows.append({
-            "Test Case ID": f"TC_{i:03}",
-            "Title": tc.get("title", ""),
-            "Type": tc.get("type", ""),
-            "Priority": tc.get("priority", ""),
-            "Steps": steps,
-            "Expected Result": tc.get("expected_result", "")
-        })
+        expected = tc.get("expected_result", "")
+        if isinstance(expected, list):
+            expected = "\n".join(str(e) for e in expected)
+
+        rows.append(
+            {
+                "Test Case ID": f"TC_{i:03}",
+                "Title": tc.get("title", ""),
+                "Type": tc.get("type", ""),
+                "Priority": tc.get("priority", ""),
+                "Steps": steps,
+                "Expected Result": expected,
+            }
+        )
 
     return pd.DataFrame(rows)
 
@@ -162,9 +192,7 @@ def generate_excel(df):
 # ------------------------------
 # Streamlit UI
 # ------------------------------
-st.set_page_config(page_title="GenAI QA Agent", layout="wide")
-
-st.title("🧠 GenAI Test Case Generator (From:Ashique)")
+st.title("🧠 GenAI Test Case Generator (From: Ashique)")
 
 requirement = st.text_area("👉 Enter Requirement", height=200)
 
@@ -188,13 +216,15 @@ if st.button("🚀 Generate Test Cases"):
                 label="📥 Download Excel",
                 data=excel_data,
                 file_name="test_cases.xlsx",
-                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
             )
 
             st.subheader("📋 Detailed View")
             for _, row in df.iterrows():
                 st.markdown(f"### {row['Title']}")
-                st.write(f"**Type:** {row['Type']} | **Priority:** {row['Priority']}")
+                st.write(
+                    f"**Type:** {row['Type']} | **Priority:** {row['Priority']}"
+                )
                 st.write("**Steps:**")
                 st.text(row["Steps"])
                 st.write(f"**Expected Result:** {row['Expected Result']}")
